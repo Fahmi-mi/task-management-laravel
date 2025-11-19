@@ -1,0 +1,828 @@
+============================================================
+PROYEK: SISTEM MANAJEMEN TUGAS (LARAVEL 12 BEST PRACTICE)
+============================================================
+
+1. ARSITEKTUR & STRUKTUR KODE
+-----------------------------
+* Prinsip Utama: FAT MODELS, SKINNY CONTROLLERS.
+* Logika Bisnis: Dipisahkan ke **Service Classes** atau **Actions**.
+* Standard: Kepatuhan PSR-12.
+
+Folder Baru yang Disarankan:
+- app/Services/ (Untuk TaskService, UserService, dll.)
+- app/Actions/ (Untuk operasi tunggal yang kompleks, misal: ProcessPaymentAction)
+- app/Http/Resources/Api/V1/ (Untuk API Resources)
+- app/Http/Requests/Api/V1/ (Untuk Form Requests)
+
+2. DATABASE & MODELING
+----------------------
+* Model: Task, Category, User (default).
+* Relasi:
+    - User hasMany Tasks
+    - Task belongsTo User (creator/owner)
+    - Task belongsTo Category
+* Migrations: Gunakan tipe data yang tepat (misal: UUIDs jika diperlukan, ENUM Casting untuk Status).
+* Eager Loading: **Wajib** digunakan di Controller/Service untuk relasi (cth: `Task::with(['user', 'category'])`).
+
+3. AUTENTIKASI & OTORISASI
+--------------------------
+* Autentikasi API: **Laravel Sanctum**.
+    * Digunakan untuk SPA (Single Page Application) atau Mobile App.
+    * Route: `Route::middleware('auth:sanctum')->group(...)`
+* Otorisasi (Izin): **Laravel Policies**.
+    * Buat: `TaskPolicy` (`php artisan make:policy TaskPolicy --model=Task`).
+    * Implementasi: Pengecekan izin di TaskController menggunakan `$this->authorizeResource(Task::class, 'task');` atau manual `$this->authorize('update', $task);`.
+    * Contoh Policy: Pastikan User hanya bisa memodifikasi Task miliknya.
+
+4. VALIDASI & INPUT KEAMANAN
+----------------------------
+* Validasi: **Hanya** menggunakan **Form Requests**.
+    * Buat: `StoreTaskRequest`, `UpdateTaskRequest`.
+    * Tujuan: Memisahkan logika validasi yang kompleks dari Controller.
+* Keamanan:
+    * Gunakan `$request->validated()` di Controller/Service.
+    * Pastikan data dibersihkan (sanitized) jika perlu di Form Request.
+
+5. BUSINESS LOGIC (SERVICES)
+----------------------------
+* File: `app/Services/TaskService.php`
+* Tanggung Jawab:
+    * Menangani proses pembuatan, pembaruan, dan penghapusan Task yang melibatkan banyak langkah.
+    * Melibatkan **Database Transactions** (`DB::transaction(...)`) untuk operasi penting (misalnya, membuat Task dan mengirim notifikasi).
+    * Dipanggil oleh Controller atau Jobs.
+
+6. PERFORMA & ASYNCHRONOUS TASKS
+--------------------------------
+* Queues: **Wajib** digunakan untuk proses yang memakan waktu (Asynchronous).
+    * Buat: `SendTaskCreatedNotification`, `ProcessTaskImageJob`.
+    * Implementasi: Panggil di Service/Controller: `SendTaskCreatedNotification::dispatch($task);`
+    * Konfigurasi: Setup driver Queue (Redis/Database) di `.env`.
+* Caching: Digunakan untuk data yang jarang berubah.
+    * Contoh: Daftar Category Task: `Cache::remember('task_categories', 3600, fn () => Category::all());`
+
+7. API & RESPONSES
+------------------
+* API Versioning: Gunakan prefix di route: `Route::prefix('v1')->group(...)`
+* Response Format: Gunakan **API Resources** untuk memformat output JSON.
+    * Buat: `TaskResource`, `UserResource`.
+    * Tujuan: Menjamin output API yang konsisten dan menyembunyikan detail database yang tidak perlu.
+    * Contoh: `return TaskResource::collection($tasks);`
+
+8. TESTING (Pengujian)
+----------------------
+* Wajib membuat pengujian untuk setiap fitur utama.
+* Feature Tests: Menguji alur HTTP (request-response).
+    * Contoh: `TaskCreationTest.php` (Menguji StoreTaskRequest dan TaskController).
+    * Gunakan *Factories* (`Task::factory()->create()`) dan *Acting As* (`$this->actingAs($user)->post(...)`).
+* Unit Tests: Menguji Service Classes dan logika di Models.
+
+============================================================
+STRUKTUR FOLDER MINIMUM YANG DIBUTUHKAN:
+============================================================
+
+.env
+app/
+  Services/
+    TaskService.php
+  Http/
+    Controllers/
+      Api/V1/
+        TaskController.php
+    Requests/
+      Api/V1/
+        StoreTaskRequest.php
+        UpdateTaskRequest.php
+    Resources/
+      Api/V1/
+        TaskResource.php
+  Models/
+    Task.php
+  Policies/
+    TaskPolicy.php
+  Jobs/
+    SendTaskCreatedNotification.php
+database/
+  migrations/
+  seeders/
+routes/
+  api.php
+tests/
+  Feature/
+    TaskManagementTest.php
+
+============================================================
+CONTOH KODE IMPLEMENTASI:
+============================================================
+
+/**
+ * MIGRATION: Create tasks table
+ * File: database/migrations/xxxx_xx_xx_create_tasks_table.php
+ */
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('tasks', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->onDelete('cascade');
+            $table->foreignId('category_id')->nullable()->constrained()->onDelete('set null');
+            $table->string('title');
+            $table->text('description')->nullable();
+            $table->enum('status', ['pending', 'in_progress', 'completed'])->default('pending');
+            $table->timestamp('due_date')->nullable();
+            $table->timestamps();
+            
+            $table->index(['user_id', 'status']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('tasks');
+    }
+};
+
+/**
+ * MIGRATION: Create categories table
+ * File: database/migrations/xxxx_xx_xx_create_categories_table.php
+ */
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('categories', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('color')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('categories');
+    }
+};
+
+/**
+ * MODEL: Task
+ * File: app/Models/Task.php
+ */
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+class Task extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'user_id',
+        'category_id', 
+        'title',
+        'description',
+        'status',
+        'due_date'
+    ];
+
+    protected $casts = [
+        'due_date' => 'datetime',
+        'status' => 'string'
+    ];
+
+    // Relasi
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function category(): BelongsTo
+    {
+        return $this->belongsTo(Category::class);
+    }
+
+    // Scope untuk query builder
+    public function scopeByUser($query, $userId)
+    {
+        return $query->where('user_id', $userId);
+    }
+
+    public function scopeStatus($query, $status)
+    {
+        return $query->where('status', $status);
+    }
+}
+
+/**
+ * MODEL: Category
+ * File: app/Models/Category.php
+ */
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+class Category extends Model
+{
+    use HasFactory;
+
+    protected $fillable = [
+        'name',
+        'color'
+    ];
+
+    // Relasi
+    public function tasks(): HasMany
+    {
+        return $this->hasMany(Task::class);
+    }
+}
+
+/**
+ * SERVICE: TaskService
+ * File: app/Services/TaskService.php
+ */
+<?php
+
+namespace App\Services;
+
+use App\Models\Task;
+use App\Models\User;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Cache;
+
+class TaskService
+{
+    public function create(array $data, User $user): Task
+    {
+        return DB::transaction(function () use ($data, $user) {
+            $task = Task::create([
+                'user_id' => $user->id,
+                ...$data
+            ]);
+
+            // Dispatch job untuk notifikasi
+            // SendTaskCreatedNotification::dispatch($task);
+
+            return $task;
+        });
+    }
+
+    public function update(Task $task, array $data): Task
+    {
+        return DB::transaction(function () use ($task, $data) {
+            $task->update($data);
+
+            // Clear cache terkait
+            Cache::forget('task_categories');
+
+            return $task;
+        });
+    }
+
+    public function delete(Task $task): bool
+    {
+        return DB::transaction(function () use ($task) {
+            $task->delete();
+            return true;
+        });
+    }
+
+    public function getTasksWithRelations($userId, array $relations = ['user', 'category'])
+    {
+        return Task::with($relations)
+            ->where('user_id', $userId)
+            ->orderBy('created_at', 'desc')
+            ->get();
+    }
+
+    public function getTasksByStatus($userId, $status, array $relations = ['user', 'category'])
+    {
+        return Task::with($relations)
+            ->where('user_id', $userId)
+            ->where('status', $status)
+            ->orderBy('created_at', 'desc')
+            ->get();
+    }
+}
+
+/**
+ * FORM REQUEST: StoreTaskRequest
+ * File: app/Http/Requests/Api/V1/StoreTaskRequest.php
+ */
+<?php
+
+namespace App\Http\Requests\Api\V1;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class StoreTaskRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return true; // Otorisasi akan ditangani di controller/policy
+    }
+
+    public function rules(): array
+    {
+        return [
+            'title' => 'required|string|max:255',
+            'description' => 'nullable|string',
+            'category_id' => 'nullable|exists:categories,id',
+            'status' => 'sometimes|string|in:pending,in_progress,completed',
+            'due_date' => 'nullable|date'
+        ];
+    }
+
+    public function messages(): array
+    {
+        return [
+            'title.required' => 'Judul tugas wajib diisi.',
+            'title.string' => 'Judul harus berupa teks.',
+            'title.max' => 'Judul tidak boleh lebih dari 255 karakter.',
+            'category_id.exists' => 'Kategori yang dipilih tidak valid.',
+            'status.in' => 'Status harus salah satu dari: pending, in_progress, completed.'
+        ];
+    }
+}
+
+/**
+ * FORM REQUEST: UpdateTaskRequest
+ * File: app/Http/Requests/Api/V1/UpdateTaskRequest.php
+ */
+<?php
+
+namespace App\Http\Requests\Api\V1;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class UpdateTaskRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return true; // Otorisasi akan ditangani di controller/policy
+    }
+
+    public function rules(): array
+    {
+        return [
+            'title' => 'sometimes|string|max:255',
+            'description' => 'nullable|string',
+            'category_id' => 'nullable|exists:categories,id',
+            'status' => 'sometimes|string|in:pending,in_progress,completed',
+            'due_date' => 'nullable|date'
+        ];
+    }
+
+    public function messages(): array
+    {
+        return [
+            'title.string' => 'Judul harus berupa teks.',
+            'title.max' => 'Judul tidak boleh lebih dari 255 karakter.',
+            'category_id.exists' => 'Kategori yang dipilih tidak valid.',
+            'status.in' => 'Status harus salah satu dari: pending, in_progress, completed.'
+        ];
+    }
+}
+
+/**
+ * POLICY: TaskPolicy
+ * File: app/Policies/TaskPolicy.php
+ */
+<?php
+
+namespace App\Policies;
+
+use App\Models\Task;
+use App\Models\User;
+use Illuminate\Auth\Access\Response;
+
+class TaskPolicy
+{
+    public function view(User $user, Task $task): bool
+    {
+        return $user->is($task->user);
+    }
+
+    public function create(User $user): bool
+    {
+        return true; // Semua user bisa membuat task
+    }
+
+    public function update(User $user, Task $task): bool
+    {
+        return $user->is($task->user);
+    }
+
+    public function delete(User $user, Task $task): bool
+    {
+        return $user->is($task->user);
+    }
+
+    public function restore(User $user, Task $task): bool
+    {
+        return $user->is($task->user);
+    }
+
+    public function forceDelete(User $user, Task $task): bool
+    {
+        return $user->is($task->user);
+    }
+}
+
+/**
+ * RESOURCE: TaskResource
+ * File: app/Http/Resources/Api/V1/TaskResource.php
+ */
+<?php
+
+namespace App\Http\Resources\Api\V1;
+
+use Illuminate\Http\Resources\Json\JsonResource;
+
+class TaskResource extends JsonResource
+{
+    public function toArray($request): array
+    {
+        return [
+            'id' => $this->id,
+            'title' => $this->title,
+            'description' => $this->description,
+            'status' => $this->status,
+            'due_date' => $this->due_date?->format('Y-m-d H:i:s'),
+            'created_at' => $this->created_at?->format('Y-m-d H:i:s'),
+            'updated_at' => $this->updated_at?->format('Y-m-d H:i:s'),
+            'relationships' => [
+                'user' => [
+                    'id' => $this->user->id,
+                    'name' => $this->user->name,
+                    'email' => $this->user->email
+                ],
+                'category' => $this->category ? [
+                    'id' => $this->category->id,
+                    'name' => $this->category->name,
+                    'color' => $this->category->color
+                ] : null
+            ]
+        ];
+    }
+}
+
+/**
+ * CONTROLLER: TaskController
+ * File: app/Http/Controllers/Api/V1/TaskController.php
+ */
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use App\Http\Resources\Api\V1\TaskResource;
+use App\Models\Task;
+use App\Services\TaskService;
+use Illuminate\Http\Request;
+use Illuminate\Http\JsonResponse;
+
+class TaskController extends Controller
+{
+    protected TaskService $taskService;
+
+    public function __construct(TaskService $taskService)
+    {
+        $this->middleware('auth:sanctum');
+        $this->taskService = $taskService;
+    }
+
+    public function index(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $tasks = $this->taskService->getTasksWithRelations($user->id);
+        
+        return response()->json([
+            'success' => true,
+            'data' => TaskResource::collection($tasks)
+        ]);
+    }
+
+    public function show(Task $task): JsonResponse
+    {
+        $this->authorize('view', $task);
+        
+        return response()->json([
+            'success' => true,
+            'data' => new TaskResource($task)
+        ]);
+    }
+
+    public function store(Request $request, StoreTaskRequest $storeTaskRequest): JsonResponse
+    {
+        $user = $request->user();
+        $data = $storeTaskRequest->validated();
+        
+        $task = $this->taskService->create($data, $user);
+        
+        return response()->json([
+            'success' => true,
+            'message' => 'Task created successfully.',
+            'data' => new TaskResource($task)
+        ], 201);
+    }
+
+    public function update(Request $request, Task $task, UpdateTaskRequest $updateTaskRequest): JsonResponse
+    {
+        $this->authorize('update', $task);
+        
+        $data = $updateTaskRequest->validated();
+        $task = $this->taskService->update($task, $data);
+        
+        return response()->json([
+            'success' => true,
+            'message' => 'Task updated successfully.',
+            'data' => new TaskResource($task)
+        ]);
+    }
+
+    public function destroy(Task $task): JsonResponse
+    {
+        $this->authorize('delete', $task);
+        
+        $this->taskService->delete($task);
+        
+        return response()->json([
+            'success' => true,
+            'message' => 'Task deleted successfully.'
+        ]);
+    }
+}
+
+/**
+ * JOB: SendTaskCreatedNotification
+ * File: app/Jobs/SendTaskCreatedNotification.php
+ */
+<?php
+
+namespace App\Jobs;
+
+use App\Models\Task;
+use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Bus\Dispatchable;
+use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\SerializesModels;
+
+class SendTaskCreatedNotification implements ShouldQueue
+{
+    use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
+
+    protected Task $task;
+
+    public function __construct(Task $task)
+    {
+        $this->task = $task;
+    }
+
+    public function handle(): void
+    {
+        // Implementasi pengiriman notifikasi
+        // Contoh: Kirim email, push notification, dll
+        // \Mail::to($this->task->user->email)->send(new TaskCreatedMail($this->task));
+        
+        // Log activity
+        \Log::info('Task created notification sent', [
+            'task_id' => $this->task->id,
+            'user_id' => $this->task->user_id
+        ]);
+    }
+}
+
+/**
+ * ROUTING: API Routes
+ * File: routes/api.php
+ */
+<?php
+
+use App\Http\Controllers\Api\V1\TaskController;
+use Illuminate\Support\Facades\Route;
+
+Route::prefix('v1')->group(function () {
+    // Public routes if needed
+    // Route::post('register', [AuthController::class, 'register']);
+    // Route::post('login', [AuthController::class, 'login']);
+
+    // Protected routes
+    Route::middleware('auth:sanctum')->group(function () {
+        Route::apiResource('tasks', TaskController::class);
+        
+        // Custom routes if needed
+        // Route::get('tasks/status/{status}', [TaskController::class, 'getByStatus']);
+    });
+});
+
+/**
+ * TEST: Task Management Feature Test
+ * File: tests/Feature/TaskManagementTest.php
+ */
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Task;
+use App\Models\User;
+use App\Models\Category;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class TaskManagementTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected User $user;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->user = User::factory()->create();
+    }
+
+    public function test_user_can_create_task(): void
+    {
+        $category = Category::factory()->create();
+        
+        $response = $this->actingAs($this->user, 'sanctum')
+            ->postJson('/api/v1/tasks', [
+                'title' => 'Test Task',
+                'description' => 'Test Description',
+                'category_id' => $category->id,
+                'status' => 'pending'
+            ]);
+
+        $response->assertStatus(201)
+            ->assertJson([
+                'success' => true,
+                'message' => 'Task created successfully.'
+            ]);
+
+        $this->assertDatabaseHas('tasks', [
+            'title' => 'Test Task',
+            'user_id' => $this->user->id,
+            'category_id' => $category->id
+        ]);
+    }
+
+    public function test_user_can_view_task(): void
+    {
+        $task = Task::factory()->create(['user_id' => $this->user->id]);
+        
+        $response = $this->actingAs($this->user, 'sanctum')
+            ->getJson("/api/v1/tasks/{$task->id}");
+
+        $response->assertStatus(200)
+            ->assertJson([
+                'success' => true,
+                'data' => [
+                    'id' => $task->id,
+                    'title' => $task->title
+                ]
+            ]);
+    }
+
+    public function test_user_can_update_task(): void
+    {
+        $task = Task::factory()->create(['user_id' => $this->user->id]);
+        
+        $response = $this->actingAs($this->user, 'sanctum')
+            ->putJson("/api/v1/tasks/{$task->id}", [
+                'title' => 'Updated Task Title'
+            ]);
+
+        $response->assertStatus(200)
+            ->assertJson([
+                'success' => true,
+                'message' => 'Task updated successfully.'
+            ]);
+
+        $this->assertDatabaseHas('tasks', [
+            'id' => $task->id,
+            'title' => 'Updated Task Title'
+        ]);
+    }
+
+    public function test_user_can_delete_task(): void
+    {
+        $task = Task::factory()->create(['user_id' => $this->user->id]);
+        
+        $response = $this->actingAs($this->user, 'sanctum')
+            ->deleteJson("/api/v1/tasks/{$task->id}");
+
+        $response->assertStatus(200)
+            ->assertJson([
+                'success' => true,
+                'message' => 'Task deleted successfully.'
+            ]);
+
+        $this->assertDatabaseMissing('tasks', [
+            'id' => $task->id
+        ]);
+    }
+
+    public function test_user_cannot_access_other_users_task(): void
+    {
+        $otherUser = User::factory()->create();
+        $task = Task::factory()->create(['user_id' => $otherUser->id]);
+        
+        $response = $this->actingAs($this->user, 'sanctum')
+            ->getJson("/api/v1/tasks/{$task->id}");
+
+        $response->assertStatus(403); // Forbidden
+    }
+}
+
+/**
+ * TEST: Task Service Unit Test
+ * File: tests/Unit/TaskServiceTest.php
+ */
+<?php
+
+namespace Tests\Unit;
+
+use App\Models\Task;
+use App\Models\User;
+use App\Services\TaskService;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Tests\TestCase;
+
+class TaskServiceTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected TaskService $taskService;
+    protected User $user;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->taskService = new TaskService();
+        $this->user = User::factory()->create();
+    }
+
+    public function test_can_create_task(): void
+    {
+        $data = [
+            'title' => 'Test Task',
+            'description' => 'Test Description',
+            'status' => 'pending'
+        ];
+
+        $task = $this->taskService->create($data, $this->user);
+
+        $this->assertInstanceOf(Task::class, $task);
+        $this->assertEquals($this->user->id, $task->user_id);
+        $this->assertEquals('Test Task', $task->title);
+    }
+
+    public function test_can_update_task(): void
+    {
+        $task = Task::factory()->create(['user_id' => $this->user->id]);
+        
+        $updatedData = [
+            'title' => 'Updated Title',
+            'description' => 'Updated Description'
+        ];
+
+        $updatedTask = $this->taskService->update($task, $updatedData);
+
+        $this->assertEquals('Updated Title', $updatedTask->title);
+        $this->assertEquals('Updated Description', $updatedTask->description);
+    }
+
+    public function test_can_delete_task(): void
+    {
+        $task = Task::factory()->create(['user_id' => $this->user->id]);
+        
+        $result = $this->taskService->delete($task);
+
+        $this->assertTrue($result);
+        $this->assertSoftDeleted('tasks', ['id' => $task->id]);
+    }
+}
